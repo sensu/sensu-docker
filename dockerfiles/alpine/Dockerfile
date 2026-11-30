@@ -71,6 +71,7 @@ RUN apk add --no-cache \
     ca-certificates \
     dumb-init \
     tzdata \
+    'openssl>=3.5.9-r1' \
     'zlib>=1.4-r0' && \
     ln -sf /opt/sensu/bin/entrypoint.sh /usr/local/bin/sensu-agent && \
     ln -sf /opt/sensu/bin/entrypoint.sh /usr/local/bin/sensu-backend && \
