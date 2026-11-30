@@ -54,7 +54,9 @@ VOLUME /var/lib/sensu
 
 EXPOSE 2379 2380 8080 8081 3000
 
-RUN dnf install -y libpcap nmap-ncat curl && dnf clean all
+RUN dnf install -y libpcap nmap-ncat curl && \
+    dnf upgrade -y sqlite-libs openssl-libs && \
+    dnf clean all
 
 RUN case "$TARGETPLATFORM" in \
   "linux/amd64") export DUMB_INIT_ARCH="amd64" ;; \
