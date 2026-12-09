@@ -289,6 +289,8 @@ commands:
     parameters:
       path:
         type: string
+      image:
+        type: string
       image-tag:
         type: string
     steps:
@@ -300,7 +302,7 @@ commands:
             # buildx sets TARGETPLATFORM, which the Dockerfile needs for target/<platform>/ paths.
             # Scan only linux/amd64 (the platform present in this build).
             docker buildx build --platform linux/amd64 --load \
-              -t "endorlabs-scan:<< parameters.image-tag >>" \
+              -t "<< parameters.image >>:${TARGET_REVISION}-<< parameters.image-tag >>" \
               -f "<< parameters.path >>/Dockerfile" .
       - run:
           name: Install Endor Labs CLI
@@ -314,9 +316,10 @@ commands:
           name: Scan image with Endor Labs and fail on critical or high findings
           command: |
             set -e
-            IMAGE="endorlabs-scan:<< parameters.image-tag >>"
-            TAR="$PWD/scan-image-<< parameters.image-tag >>.tar"
-            REPORT="$PWD/endor-scan-<< parameters.image-tag >>.json"
+            IMAGE="<< parameters.image >>:${TARGET_REVISION}-<< parameters.image-tag >>"
+            TAG="${TARGET_REVISION}-<< parameters.image-tag >>"
+            TAR="$PWD/scan-image-${TAG}.tar"
+            REPORT="$PWD/endor-scan-${TAG}.json"
 
             docker save -o "$TAR" "$IMAGE"
 
@@ -358,6 +361,7 @@ jobs:
     steps:
       - build-and-scan-local-image:
           path: << parameters.path >>
+          image: << parameters.image >>
           image-tag: << parameters.scan_tag >>
       - docker/build:
           image: << parameters.image >>
