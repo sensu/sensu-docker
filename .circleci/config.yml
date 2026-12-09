@@ -296,7 +296,12 @@ commands:
           name: Build image locally for scanning
           command: |
             set -e
-            docker build -t "endorlabs-scan:<< parameters.image-tag >>" "<< parameters.path >>"
+            # Match docker/build: Dockerfile lives in <path>, build context is the repo root.
+            # buildx sets TARGETPLATFORM, which the Dockerfile needs for target/<platform>/ paths.
+            # Scan only linux/amd64 (the platform present in this build).
+            docker buildx build --platform linux/amd64 --load \
+              -t "endorlabs-scan:<< parameters.image-tag >>" \
+              -f "<< parameters.path >>/Dockerfile" .
       - run:
           name: Install Endor Labs CLI
           command: |
