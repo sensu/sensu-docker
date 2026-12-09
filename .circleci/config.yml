@@ -285,7 +285,53 @@ commands:
       - run: >
           docker run --rm << parameters.image >>:<< parameters.tag >>
           sh -c "<< parameters.command >>"
+  build-and-scan-local-image:
+    parameters:
+      path:
+        type: string
+      image-tag:
+        type: string
+    steps:
+      - run:
+          name: Build image locally for scanning
+          command: |
+            set -e
+            docker build -t "endorlabs-scan:<< parameters.image-tag >>" "<< parameters.path >>"
+      - run:
+          name: Install Endor Labs CLI
+          command: |
+            set -e
+            curl -fsSL https://api.endorlabs.com/download/latest/endorctl_linux_amd64 -o endorctl
+            echo "$(curl -fsSL https://api.endorlabs.com/sha/latest/endorctl_linux_amd64)  endorctl" | sha256sum -c
+            chmod +x endorctl
+            ./endorctl --version
+      - run:
+          name: Scan image with Endor Labs and fail on critical or high findings
+          command: |
+            set -e
+            IMAGE="endorlabs-scan:<< parameters.image-tag >>"
+            TAR="$PWD/scan-image-<< parameters.image-tag >>.tar"
+            REPORT="$PWD/endor-scan-<< parameters.image-tag >>.json"
 
+            docker save -o "$TAR" "$IMAGE"
+
+            # endorctl exits non-zero on scan errors, which fails the job.
+            ./endorctl container scan \
+              --namespace="${ENDOR_NAMESPACE}" \
+              --image="$IMAGE" \
+              --image-tar="$TAR" \
+              --project-name="sensu-container-images" \
+              -o json > "$REPORT"
+
+            # Fail-closed gate: any CRITICAL or HIGH severity string in the report fails the job.
+            command -v jq >/dev/null || sudo apt-get install -y jq
+            COUNT=$(jq '[.. | strings | select(test("^(critical|high)$"; "i"))] | length' "$REPORT")
+            echo "Critical/high severity matches: $COUNT"
+            if [ "$COUNT" -gt 0 ]; then
+              echo "Image $IMAGE has critical or high vulnerabilities; failing."
+              exit 1
+            fi
+          no_output_timeout: 20m
 jobs:
   build-docker:
     executor:
@@ -302,7 +348,12 @@ jobs:
         default: "sensu/sensu-ci"
       tag:
         type: string
+      scan_tag:
+        type: string
     steps:
+      - build-and-scan-local-image:
+          path: << parameters.path >>
+          image-tag: << parameters.scan_tag >>
       - docker/build:
           image: << parameters.image >>
           tag: << parameters.tag >>
@@ -321,6 +372,9 @@ workflows:
           platforms: linux/386,linux/amd64,linux/arm/v6,linux/arm/v7,linux/arm64,linux/ppc64le,linux/s390x
           path: dockerfiles/alpine
           tag: "$TARGET_BRANCH_NO_SLASHES-$CIRCLE_BRANCH_NO_SLASHES-alpine,$TARGET_REVISION-alpine,$SENSU_VERSION-$BUILD_NUMBER-alpine"
+          scan_tag: alpine
+          context:
+            - endorlabs
           pre-steps:
             - checkout
             - docker-login
@@ -385,6 +439,9 @@ workflows:
           platforms: linux/amd64
           path: dockerfiles/ubi8
           tag: "$TARGET_BRANCH_NO_SLASHES-$CIRCLE_BRANCH_NO_SLASHES-rhel8,$TARGET_REVISION-rhel8,$SENSU_VERSION-$BUILD_NUMBER-rhel8"
+          scan_tag: rhel8
+          context:
+            - endorlabs
           pre-steps:
             - checkout
             - docker-login
@@ -423,6 +480,9 @@ workflows:
           platforms: linux/amd64
           path: dockerfiles/ubi9
           tag: "$TARGET_BRANCH_NO_SLASHES-$CIRCLE_BRANCH_NO_SLASHES-rhel9,$TARGET_REVISION-rhel9,$SENSU_VERSION-$BUILD_NUMBER-rhel9"
+          scan_tag: rhel9
+          context:
+            - endorlabs
           pre-steps:
             - checkout
             - docker-login
@@ -461,6 +521,9 @@ workflows:
           platforms: linux/amd64
           path: dockerfiles/ubi10
           tag: "$TARGET_BRANCH_NO_SLASHES-$CIRCLE_BRANCH_NO_SLASHES-rhel10,$TARGET_REVISION-rhel10,$SENSU_VERSION-$BUILD_NUMBER-rhel10"
+          scan_tag: rhel10
+          context:
+            - endorlabs
           pre-steps:
             - checkout
             - docker-login
