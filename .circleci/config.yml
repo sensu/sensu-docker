@@ -285,24 +285,38 @@ commands:
       - run: >
           docker run --rm << parameters.image >>:<< parameters.tag >>
           sh -c "<< parameters.command >>"
-  build-and-scan-local-image:
+jobs:
+  build-docker:
+    executor:
+      name: docker/machine
+      image: "default"
+      dlc: true
     parameters:
+      platforms:
+        type: string
       path:
         type: string
       image:
         type: string
-      image-tag:
+        default: "sensu/sensu-ci"
+      tag:
+        type: string
+      scan_tag:
         type: string
     steps:
       - run:
-          name: Build image locally for scanning
+          name: Build and push staging image once (used for scan and publish)
           command: |
             set -e
-            # Match docker/build: Dockerfile lives in <path>, build context is the repo root.
-            # buildx sets TARGETPLATFORM, which the Dockerfile needs for target/<platform>/ paths.
-            # Scan only linux/amd64 (the platform present in this build).
-            docker buildx build --platform linux/amd64 --load \
-              -t "<< parameters.image >>:${TARGET_REVISION}-<< parameters.image-tag >>" \
+            STAGING_IMAGE="<< parameters.image >>:staging-${CIRCLE_SHA1}-<< parameters.scan_tag >>"
+            echo "export STAGING_IMAGE=${STAGING_IMAGE}" >> $BASH_ENV
+            # Same build as docker/build, with the repo root as context so entrypoint.sh and target/ resolve.
+            docker buildx build \
+              --platform=<< parameters.platforms >> \
+              --label=version=$SENSU_VERSION \
+              --label=release=$BUILD_NUMBER \
+              --push \
+              -t "${STAGING_IMAGE}" \
               -f "<< parameters.path >>/Dockerfile" .
       - run:
           name: Install Endor Labs CLI
@@ -313,21 +327,13 @@ commands:
             chmod +x endorctl
             ./endorctl --version
       - run:
-          name: Scan image with Endor Labs and fail on critical or high findings
+          name: Scan the pushed image with Endor Labs (fail on critical or high)
           command: |
             set -e
-            IMAGE="<< parameters.image >>:${TARGET_REVISION}-<< parameters.image-tag >>"
-            TAG="${TARGET_REVISION}-<< parameters.image-tag >>"
-            TAR="$PWD/scan-image-${TAG}.tar"
-            REPORT="$PWD/endor-scan-${TAG}.json"
-
-            docker save -o "$TAR" "$IMAGE"
-
-            # endorctl exits non-zero on scan errors, which fails the job.
+            REPORT="$PWD/endor-scan.json"
             ./endorctl container scan \
               --namespace="${ENDOR_NAMESPACE}" \
-              --image="$IMAGE" \
-              --image-tar="$TAR" \
+              --image="${STAGING_IMAGE}" \
               --project-name="sensu-container-images" \
               -o json > "$REPORT"
 
@@ -336,7 +342,7 @@ commands:
             COUNT=$(jq '[.. | strings | select(test("^(critical|high)$"; "i"))] | length' "$REPORT")
             echo "Critical/high severity matches: $COUNT"
             if [ "$COUNT" -gt 0 ]; then
-              echo "Image $IMAGE has critical or high vulnerabilities; failing."
+              echo "Image ${STAGING_IMAGE} has critical or high vulnerabilities; not publishing."
               exit 1
             fi
           no_output_timeout: 20m
@@ -350,11 +356,9 @@ commands:
               exit 0
             fi
             PR_NUMBER="${CIRCLE_PULL_REQUEST##*/}"
-            TAG="${TARGET_REVISION}-<< parameters.image-tag >>"
-            REPORT="$PWD/endor-scan-${TAG}.json"
-            IMAGE="<< parameters.image >>:${TAG}"
+            REPORT="$PWD/endor-scan.json"
             if [ ! -f "$REPORT" ]; then
-              echo "No scan report at $REPORT; nothing to post."
+              echo "No scan report found; nothing to post."
               exit 0
             fi
 
@@ -367,9 +371,9 @@ commands:
             ' "$REPORT" 2>/dev/null | head -n 200)
             COUNT=$(jq '[.. | strings | select(test("^(critical|high)$"; "i"))] | length' "$REPORT")
 
-            BODY="$PWD/endor-pr-comment-${TAG}.md"
+            BODY="$PWD/endor-pr-comment.md"
             {
-              echo "## Endor Labs container scan: \`${IMAGE}\`"
+              echo "## Endor Labs container scan: \`${STAGING_IMAGE}\`"
               echo
               echo "Critical or high severity matches: **${COUNT}**"
               echo
@@ -397,38 +401,16 @@ commands:
               "https://api.github.com/repos/sensu/sensu-docker/issues/${PR_NUMBER}/comments" \
               > /dev/null && echo "Posted Endor Labs report to PR #${PR_NUMBER}."
           no_output_timeout: 5m
-jobs:
-  build-docker:
-    executor:
-      name: docker/machine
-      image: "default"
-      dlc: true
-    parameters:
-      platforms:
-        type: string
-      path:
-        type: string
-      image:
-        type: string
-        default: "sensu/sensu-ci"
-      tag:
-        type: string
-      scan_tag:
-        type: string
-    steps:
-      - build-and-scan-local-image:
-          path: << parameters.path >>
-          image: << parameters.image >>
-          image-tag: << parameters.scan_tag >>
-      - docker/build:
-          image: << parameters.image >>
-          tag: << parameters.tag >>
-          path: << parameters.path >>
-          extra_build_args: >-
-            --label=version=$SENSU_VERSION
-            --label=release=$BUILD_NUMBER
-            --push
-            --platform=<< parameters.platforms >>
+      - run:
+          name: Publish the scanned image under the release tags
+          command: |
+            set -e
+            # Retag the already-pushed manifest. No rebuild, so the published digest is the scanned digest.
+            echo "<< parameters.tag >>" | tr ',' '\n' | while read -r RELEASE_TAG; do
+              [ -n "$RELEASE_TAG" ] || continue
+              echo "Publishing << parameters.image >>:${RELEASE_TAG}"
+              docker buildx imagetools create -t "<< parameters.image >>:${RELEASE_TAG}" "${STAGING_IMAGE}"
+            done
 
 workflows:
   docker:
