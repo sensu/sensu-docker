@@ -334,16 +334,41 @@ jobs:
             TAR="$PWD/scan-image.tar"
             REPORT="$PWD/endor-scan.json"
             docker save -o "$TAR" "${STAGING_IMAGE}"
+            LOG="$PWD/endor-scan.log"
+
+            # Capture endorctl's stderr/stdout so errors are visible and can be checked.
+            set +e
             ./endorctl container scan \
               --namespace="${ENDOR_NAMESPACE}" \
               --image="${STAGING_IMAGE}" \
               --image-tar="$TAR" \
               --project-name="sensu-container-images" \
-              -o json > "$REPORT"
+              -o json > "$REPORT" 2> "$LOG"
+            SCAN_EXIT=$?
+            set -e
+            cat "$LOG" >&2
+
+            # Fail closed. A scan that did not complete must never count as clean.
+            if [ "$SCAN_EXIT" -ne 0 ]; then
+              echo "endorctl exited with ${SCAN_EXIT}; scan did not complete. Not pushing."
+              exit 1
+            fi
+            if grep -qE "^ERROR|dependency-resolution-error|scan failure" "$LOG"; then
+              echo "Endor Labs reported an error or unresolved dependencies. Not pushing."
+              exit 1
+            fi
+            if ! jq -e . "$REPORT" >/dev/null 2>&1; then
+              echo "Scan report is not valid JSON. Not pushing."
+              exit 1
+            fi
 
             # Fail-closed gate: any CRITICAL or HIGH severity string in the report fails the job.
             command -v jq >/dev/null || sudo apt-get install -y jq
             COUNT=$(jq '[.. | strings | select(test("^(critical|high)$"; "i"))] | length' "$REPORT")
+            if ! [[ "$COUNT" =~ ^[0-9]+$ ]]; then
+              echo "Could not read a severity count from the report. Not pushing."
+              exit 1
+            fi
             echo "Critical/high severity matches: $COUNT"
             if [ "$COUNT" -gt 0 ]; then
               echo "Image ${STAGING_IMAGE} has critical or high vulnerabilities; not pushing."
