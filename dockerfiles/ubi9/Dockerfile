@@ -56,7 +56,9 @@ EXPOSE 2379 2380 8080 8081 3000
 
 # ubi9 base already ships curl-minimal (provides /usr/bin/curl); installing
 # "curl" conflicts with it, so only add the packages not present in the base.
-RUN dnf install -y libpcap nmap-ncat && dnf clean all
+RUN dnf install -y libpcap nmap-ncat && \
+    dnf upgrade -y sqlite-libs openssl-libs && \
+    dnf clean all
 
 RUN case "$TARGETPLATFORM" in \
   "linux/amd64") export DUMB_INIT_ARCH="amd64" ;; \

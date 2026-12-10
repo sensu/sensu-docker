@@ -305,17 +305,18 @@ jobs:
         type: string
     steps:
       - run:
-          name: Build and push staging image once (used for scan and publish)
+          name: 1. Build the staging image locally (not pushed)
           command: |
             set -e
             STAGING_IMAGE="<< parameters.image >>:staging-${CIRCLE_SHA1}-<< parameters.scan_tag >>"
             echo "export STAGING_IMAGE=${STAGING_IMAGE}" >> $BASH_ENV
-            # Same build as docker/build, with the repo root as context so entrypoint.sh and target/ resolve.
+            # Dockerfile in <path>, build context is the repo root (entrypoint.sh and target/ live there).
+            # --load puts the image in the local daemon so it can be scanned before any push.
             docker buildx build \
-              --platform=<< parameters.platforms >> \
+              --platform=linux/amd64 \
               --label=version=$SENSU_VERSION \
               --label=release=$BUILD_NUMBER \
-              --push \
+              --load \
               -t "${STAGING_IMAGE}" \
               -f "<< parameters.path >>/Dockerfile" .
       - run:
@@ -327,13 +328,16 @@ jobs:
             chmod +x endorctl
             ./endorctl --version
       - run:
-          name: Scan the pushed image with Endor Labs (fail on critical or high)
+          name: 2. Scan the staging image with Endor Labs (fail on critical or high)
           command: |
             set -e
+            TAR="$PWD/scan-image.tar"
             REPORT="$PWD/endor-scan.json"
+            docker save -o "$TAR" "${STAGING_IMAGE}"
             ./endorctl container scan \
               --namespace="${ENDOR_NAMESPACE}" \
               --image="${STAGING_IMAGE}" \
+              --image-tar="$TAR" \
               --project-name="sensu-container-images" \
               -o json > "$REPORT"
 
@@ -342,12 +346,12 @@ jobs:
             COUNT=$(jq '[.. | strings | select(test("^(critical|high)$"; "i"))] | length' "$REPORT")
             echo "Critical/high severity matches: $COUNT"
             if [ "$COUNT" -gt 0 ]; then
-              echo "Image ${STAGING_IMAGE} has critical or high vulnerabilities; not publishing."
+              echo "Image ${STAGING_IMAGE} has critical or high vulnerabilities; not pushing."
               exit 1
             fi
           no_output_timeout: 20m
       - run:
-          name: Post Endor Labs report to the pull request
+          name: 3. Post Endor Labs findings to the pull request
           when: always
           command: |
             # Only pull request builds have a PR number; skip branch and triggered builds.
@@ -402,15 +406,21 @@ jobs:
               > /dev/null && echo "Posted Endor Labs report to PR #${PR_NUMBER}."
           no_output_timeout: 5m
       - run:
-          name: Publish the scanned image under the release tags
+          name: 4. Push the staging image once (all platforms, plus release tags)
           command: |
             set -e
-            # Retag the already-pushed manifest. No rebuild, so the published digest is the scanned digest.
-            echo "<< parameters.tag >>" | tr ',' '\n' | while read -r RELEASE_TAG; do
-              [ -n "$RELEASE_TAG" ] || continue
-              echo "Publishing << parameters.image >>:${RELEASE_TAG}"
-              docker buildx imagetools create -t "<< parameters.image >>:${RELEASE_TAG}" "${STAGING_IMAGE}"
+            # One push. Tags are added to the same push, so no second push happens.
+            TAGS=(-t "${STAGING_IMAGE}")
+            for T in $(echo "<< parameters.tag >>" | tr ',' ' '); do
+              TAGS+=(-t "<< parameters.image >>:${T}")
             done
+            docker buildx build \
+              --platform=<< parameters.platforms >> \
+              --label=version=$SENSU_VERSION \
+              --label=release=$BUILD_NUMBER \
+              --push \
+              "${TAGS[@]}" \
+              -f "<< parameters.path >>/Dockerfile" .
 
 workflows:
   docker:
