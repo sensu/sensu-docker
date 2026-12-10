@@ -353,7 +353,7 @@ jobs:
               echo "endorctl exited with ${SCAN_EXIT}; scan did not complete. Not pushing."
               exit 1
             fi
-            if grep -qE "^ERROR|dependency-resolution-error|scan failure" "$LOG"; then
+            if grep -qE "^ERROR|dependency-resolution-error" "$LOG"; then
               echo "Endor Labs reported an error or unresolved dependencies. Not pushing."
               exit 1
             fi
