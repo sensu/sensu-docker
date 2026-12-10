@@ -1,4 +1,4 @@
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 ARG ALPINE_VERSION=3.24
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS etcdctl-build
@@ -56,8 +56,8 @@ EXPOSE 2379 2380 8080 8081 3000
 
 # ubi9 base already ships curl-minimal (provides /usr/bin/curl); installing
 # "curl" conflicts with it, so only add the packages not present in the base.
-RUN dnf install -y libpcap nmap-ncat && \
-    dnf upgrade -y sqlite-libs openssl-libs && \
+RUN dnf upgrade -y && \
+    dnf install -y libpcap nmap-ncat && \
     dnf clean all
 
 RUN case "$TARGETPLATFORM" in \
