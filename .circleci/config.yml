@@ -346,7 +346,22 @@ jobs:
               -o json > "$REPORT" 2> "$LOG"
             SCAN_EXIT=$?
             set -e
-            cat "$LOG" >&2
+
+            command -v jq >/dev/null || sudo apt-get install -y jq
+
+            # Print the full scan result to the job log before any gate decision,
+            # so the findings are visible even when the job fails.
+            echo "===== Endor Labs scan log ====="
+            cat "$LOG" || true
+            echo "===== Endor Labs scan report (JSON) ====="
+            cat "$REPORT" || true
+            echo "===== Findings (severity | name | package | version | fix) ====="
+            jq -r '
+              [.. | objects | select(has("severity") or has("level"))]
+              | .[]
+              | "\((.severity // .level) | tostring) | \(.name // .meta.name // "-") | \(.target_dependency_package_name // .package_name // .package // "-") | \(.target_dependency_package_version // .package_version // .version // "-") | \(.fix_version // .fixed_version // "-")"
+            ' "$REPORT" 2>/dev/null || echo "(could not format report)"
+            echo "===== End of Endor Labs result ====="
 
             # Fail closed. A scan that did not complete must never count as clean.
             if [ "$SCAN_EXIT" -ne 0 ]; then
@@ -363,7 +378,6 @@ jobs:
             fi
 
             # Fail-closed gate: any CRITICAL or HIGH severity string in the report fails the job.
-            command -v jq >/dev/null || sudo apt-get install -y jq
             COUNT=$(jq '[.. | strings | select(test("^(critical|high)$"; "i"))] | length' "$REPORT")
             if ! [[ "$COUNT" =~ ^[0-9]+$ ]]; then
               echo "Could not read a severity count from the report. Not pushing."
