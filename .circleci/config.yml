@@ -340,6 +340,63 @@ commands:
               exit 1
             fi
           no_output_timeout: 20m
+      - run:
+          name: Post Endor Labs report to the pull request
+          when: always
+          command: |
+            # Only pull request builds have a PR number; skip branch and triggered builds.
+            if [ -z "${CIRCLE_PULL_REQUEST:-}" ]; then
+              echo "Not a pull request build; skipping PR comment."
+              exit 0
+            fi
+            PR_NUMBER="${CIRCLE_PULL_REQUEST##*/}"
+            TAG="${TARGET_REVISION}-<< parameters.image-tag >>"
+            REPORT="$PWD/endor-scan-${TAG}.json"
+            IMAGE="<< parameters.image >>:${TAG}"
+            if [ ! -f "$REPORT" ]; then
+              echo "No scan report at $REPORT; nothing to post."
+              exit 0
+            fi
+
+            # Critical/high findings from the report. The report schema is not confirmed,
+            # so match any object that carries a critical or high severity value.
+            FINDINGS=$(jq -r '
+              [.. | objects | select(((.severity // .level // "") | tostring) | test("^(critical|high)$"; "i"))]
+              | .[]
+              | "| \((.severity // .level) | tostring) | \(.name // .meta.name // "-") | \(.target_dependency_package_name // .package_name // .package // "-") | \(.target_dependency_package_version // .package_version // .version // "-") | \(.fix_version // .fixed_version // "-") |"
+            ' "$REPORT" 2>/dev/null | head -n 200)
+            COUNT=$(jq '[.. | strings | select(test("^(critical|high)$"; "i"))] | length' "$REPORT")
+
+            BODY="$PWD/endor-pr-comment-${TAG}.md"
+            {
+              echo "## Endor Labs container scan: \`${IMAGE}\`"
+              echo
+              echo "Critical or high severity matches: **${COUNT}**"
+              echo
+              if [ -n "$FINDINGS" ]; then
+                echo "| Severity | Finding | Package | Version | Fix |"
+                echo "|---|---|---|---|---|"
+                echo "$FINDINGS"
+              else
+                echo "No critical or high findings were listed in the report. See the full report in the Endor Labs console."
+              fi
+              echo
+              echo "Full results: https://app.endorlabs.com (project \`sensu-container-images\`)"
+            } > "$BODY"
+
+            jq -Rs '{body: .}' "$BODY" > "$BODY.json"
+            if [ -z "${GITHUB_TOKEN:-}" ]; then
+              echo "GITHUB_TOKEN is not set in the endorlabs context; cannot post the PR comment."
+              exit 0
+            fi
+            curl -fsS -X POST \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/json" \
+              --data-binary "@$BODY.json" \
+              "https://api.github.com/repos/sensu/sensu-docker/issues/${PR_NUMBER}/comments" \
+              > /dev/null && echo "Posted Endor Labs report to PR #${PR_NUMBER}."
+          no_output_timeout: 5m
 jobs:
   build-docker:
     executor:
