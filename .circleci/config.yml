@@ -401,6 +401,12 @@ jobs:
               exit 1
             fi
           no_output_timeout: 20m
+      - store_artifacts:
+          path: endor-findings.md
+          destination: endor/endor-findings-<< parameters.scan_tag >>.md
+      - store_artifacts:
+          path: endor-scan.json
+          destination: endor/endor-scan-<< parameters.scan_tag >>.json
       - run:
           name: 3. Post Endor Labs findings to the pull request
           when: always
@@ -417,8 +423,9 @@ jobs:
               exit 0
             fi
 
-            # Critical/high findings from the report. The report schema is not confirmed,
-            # so match any object that carries a critical or high severity value.
+            # Link to the artifacts uploaded by the store_artifacts step for this scan.
+            ARTIFACT_BASE="${CIRCLE_BUILD_URL}"
+            TAG_SHORT="<< parameters.scan_tag >>"
             FINDINGS_MD="$PWD/endor-findings.md"
             if [ -s "$FINDINGS_MD" ] && [ "$(wc -l < "$FINDINGS_MD")" -gt 2 ]; then
               FINDINGS=$(cat "$FINDINGS_MD")
@@ -440,6 +447,8 @@ jobs:
               fi
               echo
               echo "Full results: https://app.endorlabs.com (project \`sensu-container-images\`)"
+              echo
+              echo "Attached to this build as \`endor/endor-findings-${TAG_SHORT}.md\` and \`endor/endor-scan-${TAG_SHORT}.json\`: [build artifacts](${ARTIFACT_BASE}/artifacts)"
             } > "$BODY"
 
             jq -Rs '{body: .}' "$BODY" > "$BODY.json"
