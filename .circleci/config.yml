@@ -366,7 +366,7 @@ jobs:
               endorctl api list -r Finding --namespace "${ENDOR_NAMESPACE}" -o json \
                 -f "spec.target_uuid==${T}" 2>/dev/null \
               | jq -r '(.list.objects // .objects // [])[]
-                  | select((.spec.level // "") | test("(CRITICAL|HIGH)$"; "i"))
+                  | select((.spec.level // "") | test("(CRITICAL|HIGH|MEDIUM)$"; "i"))
                   | "| \(.spec.level | sub("^FINDING_LEVEL_"; "")) | \((.meta.description // "") | capture("^(?<c>CVE-[0-9-]+)").c // "-") | \(.spec.target_dependency_package_name // "-") | \(.spec.target_dependency_version // "-") | \((.meta.description // "-") | gsub("\\|"; "/") | .[0:140]) |"' \
                 >> "$FINDINGS_MD" || true
             done
