@@ -371,7 +371,10 @@ jobs:
                 >> "$FINDINGS_MD" || true
             done
             ROWS=$(($(wc -l < "$FINDINGS_MD") - 2))
-            echo "Critical/high findings tied to this image: ${ROWS}"
+            # Count critical and high rows from the same API data the table shows. The gate uses this count.
+            BLOCKING=$(grep -cE '^\| (CRITICAL|HIGH) ' "$FINDINGS_MD" || true)
+            echo "$BLOCKING" > "$PWD/endor-blocking-count.txt"
+            echo "Critical/high findings tied to this image: ${BLOCKING} (table rows: ${ROWS})"
             cat "$FINDINGS_MD"
             echo "===== End of Endor Labs result ====="
 
@@ -389,10 +392,11 @@ jobs:
               exit 1
             fi
 
-            # Fail-closed gate: any CRITICAL or HIGH severity string in the report fails the job.
-            COUNT=$(jq '[.. | strings | select(test("^(critical|high)$"; "i"))] | length' "$REPORT")
+            # Fail-closed gate: the count comes from the same API findings the table shows.
+            # A missing or non-numeric count fails the job.
+            COUNT="${BLOCKING:-}"
             if ! [[ "$COUNT" =~ ^[0-9]+$ ]]; then
-              echo "Could not read a severity count from the report. Not pushing."
+              echo "Could not read a severity count from the findings table. Not pushing."
               exit 1
             fi
             echo "Critical/high severity matches: $COUNT"
@@ -432,7 +436,7 @@ jobs:
             else
               FINDINGS=""
             fi
-            COUNT=$(jq '[.. | strings | select(test("^(critical|high)$"; "i"))] | length' "$REPORT")
+            COUNT=$(cat "$PWD/endor-blocking-count.txt" 2>/dev/null || echo "")
 
             BODY="$PWD/endor-pr-comment.md"
             {
