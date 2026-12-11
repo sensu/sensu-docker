@@ -355,12 +355,24 @@ jobs:
             cat "$LOG" || true
             echo "===== Endor Labs scan report (JSON) ====="
             cat "$REPORT" || true
-            echo "===== Findings (severity | name | package | version | fix) ====="
-            jq -r '
-              [.. | objects | select(has("severity") or has("level"))]
-              | .[]
-              | "\((.severity // .level) | tostring) | \(.name // .meta.name // "-") | \(.target_dependency_package_name // .package_name // .package // "-") | \(.target_dependency_package_version // .package_version // .version // "-") | \(.fix_version // .fixed_version // "-")"
-            ' "$REPORT" 2>/dev/null || echo "(could not format report)"
+            # Build the critical/high table from the Endor Labs API, one query per target
+            # UUID that the report ties to this scan. Writes $PWD/endor-findings.md.
+            FINDINGS_MD="$PWD/endor-findings.md"
+            : > "$FINDINGS_MD"
+            TARGETS=$(grep -o '"target_uuid": *"[0-9a-f]*"' "$REPORT" | grep -o '[0-9a-f]\{24\}' | sort -u)
+            echo "| Severity | CVE | Package | Version | Description |" >> "$FINDINGS_MD"
+            echo "|---|---|---|---|---|" >> "$FINDINGS_MD"
+            for T in $TARGETS; do
+              endorctl api list -r Finding --namespace "${ENDOR_NAMESPACE}" -o json \
+                -f "spec.target_uuid==${T}" 2>/dev/null \
+              | jq -r '(.list.objects // .objects // [])[]
+                  | select((.spec.level // "") | test("(CRITICAL|HIGH)$"; "i"))
+                  | "| \(.spec.level | sub("^FINDING_LEVEL_"; "")) | \((.meta.description // "") | capture("^(?<c>CVE-[0-9-]+)").c // "-") | \(.spec.target_dependency_package_name // "-") | \(.spec.target_dependency_version // "-") | \((.meta.description // "-") | gsub("\\|"; "/") | .[0:140]) |"' \
+                >> "$FINDINGS_MD" || true
+            done
+            ROWS=$(($(wc -l < "$FINDINGS_MD") - 2))
+            echo "Critical/high findings tied to this image: ${ROWS}"
+            cat "$FINDINGS_MD"
             echo "===== End of Endor Labs result ====="
 
             # Fail closed. A scan that did not complete must never count as clean.
@@ -407,11 +419,12 @@ jobs:
 
             # Critical/high findings from the report. The report schema is not confirmed,
             # so match any object that carries a critical or high severity value.
-            FINDINGS=$(jq -r '
-              [.. | objects | select(((.severity // .level // "") | tostring) | test("^(critical|high)$"; "i"))]
-              | .[]
-              | "| \((.severity // .level) | tostring) | \(.name // .meta.name // "-") | \(.target_dependency_package_name // .package_name // .package // "-") | \(.target_dependency_package_version // .package_version // .version // "-") | \(.fix_version // .fixed_version // "-") |"
-            ' "$REPORT" 2>/dev/null | head -n 200)
+            FINDINGS_MD="$PWD/endor-findings.md"
+            if [ -s "$FINDINGS_MD" ] && [ "$(wc -l < "$FINDINGS_MD")" -gt 2 ]; then
+              FINDINGS=$(cat "$FINDINGS_MD")
+            else
+              FINDINGS=""
+            fi
             COUNT=$(jq '[.. | strings | select(test("^(critical|high)$"; "i"))] | length' "$REPORT")
 
             BODY="$PWD/endor-pr-comment.md"
@@ -421,8 +434,6 @@ jobs:
               echo "Critical or high severity matches: **${COUNT}**"
               echo
               if [ -n "$FINDINGS" ]; then
-                echo "| Severity | Finding | Package | Version | Fix |"
-                echo "|---|---|---|---|---|"
                 echo "$FINDINGS"
               else
                 echo "No critical or high findings were listed in the report. See the full report in the Endor Labs console."
