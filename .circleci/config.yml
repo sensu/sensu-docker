@@ -360,19 +360,10 @@ jobs:
             FINDINGS_MD="$PWD/endor-findings.md"
             : > "$FINDINGS_MD"
             TARGETS=$(grep -o '"target_uuid": *"[0-9a-f]*"' "$REPORT" | grep -o '[0-9a-f]\{24\}' | sort -u)
-            echo "DEBUG targets: $(echo "$TARGETS" | grep -c . ) found; first=$(echo "$TARGETS" | head -1)"
-            echo "DEBUG namespace=${ENDOR_NAMESPACE:-<unset>}"
-            FIRST=$(echo "$TARGETS" | head -1)
-            if [ -n "$FIRST" ]; then
-              endorctl api list -r Finding --namespace "${ENDOR_NAMESPACE}" -o json -f "spec.target_uuid==${FIRST}" > /tmp/dbg.json 2>/tmp/dbg.err
-              echo "DEBUG api exit=$? bytes=$(wc -c < /tmp/dbg.json)"
-              tail -2 /tmp/dbg.err
-              jq -r '(.list.objects // .objects // []) | length' /tmp/dbg.json 2>&1 | sed 's/^/DEBUG objects: /'
-            fi
             echo "| Severity | CVE | Package | Version | Description |" >> "$FINDINGS_MD"
             echo "|---|---|---|---|---|" >> "$FINDINGS_MD"
             for T in $TARGETS; do
-              endorctl api list -r Finding --namespace "${ENDOR_NAMESPACE}" -o json \
+              ./endorctl api list -r Finding --namespace "${ENDOR_NAMESPACE}" -o json \
                 -f "spec.target_uuid==${T}" 2>/dev/null \
               | jq -r '(.list.objects // .objects // [])[]
                   | select((.spec.level // "") | test("(CRITICAL|HIGH|MEDIUM)$"; "i"))
