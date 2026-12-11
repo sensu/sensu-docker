@@ -1,4 +1,4 @@
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 ARG ALPINE_VERSION=3.24
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS etcdctl-build
@@ -54,8 +54,8 @@ VOLUME /var/lib/sensu
 
 EXPOSE 2379 2380 8080 8081 3000
 
-RUN dnf install -y libpcap nmap-ncat curl && \
-    dnf upgrade -y sqlite-libs openssl-libs && \
+RUN dnf upgrade -y && \
+    dnf install -y libpcap nmap-ncat curl && \
     dnf clean all
 
 RUN case "$TARGETPLATFORM" in \

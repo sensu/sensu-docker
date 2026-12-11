@@ -1,4 +1,4 @@
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 ARG ALPINE_VERSION=3.24
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS etcdctl-build
@@ -67,7 +67,8 @@ EXPOSE 2379 2380 8080 8081 3000
 RUN echo -e "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION}/main\nhttps://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION}/community\n" > /etc/apk/repositories
 
 # tzdata: https://wiki.alpinelinux.org/wiki/Setting_the_timezone
-RUN apk add --no-cache \
+RUN apk upgrade --no-cache && \
+    apk add --no-cache \
     ca-certificates \
     dumb-init \
     tzdata \
