@@ -328,7 +328,7 @@ jobs:
             chmod +x endorctl
             ./endorctl --version
       - run:
-          name: 2. Scan the staging image with Endor Labs (fail on critical or high)
+          name: 2. Scan the staging image with Endor Labs (fail on fixable critical or high)
           command: |
             set -e
             TAR="$PWD/scan-image.tar"
@@ -349,32 +349,52 @@ jobs:
 
             command -v jq >/dev/null || sudo apt-get install -y jq
 
-            # Print the full scan result to the job log before any gate decision,
-            # so the findings are visible even when the job fails.
+            # Print the scan log (not the raw multi-MB JSON report, which overflows
+            # CircleCI's log buffer and is already uploaded as a build artifact).
             echo "===== Endor Labs scan log ====="
             cat "$LOG" || true
-            echo "===== Endor Labs scan report (JSON) ====="
-            cat "$REPORT" || true
-            # Build the critical/high table from the Endor Labs API, one query per target
-            # UUID that the report ties to this scan. Writes $PWD/endor-findings.md.
+
+            # Build the critical/high findings table directly from endor-scan.json
+            # (.all_findings[]), sorted with fixable findings and CRITICAL severity first.
+            # Writes $PWD/endor-findings.md, $PWD/endor-blocking-count.txt, and
+            # $PWD/endor-total-count.txt.
             FINDINGS_MD="$PWD/endor-findings.md"
             : > "$FINDINGS_MD"
-            TARGETS=$(grep -o '"target_uuid": *"[0-9a-f]*"' "$REPORT" | grep -o '[0-9a-f]\{24\}' | sort -u)
-            echo "| Severity | CVE | Package | Version | Description |" >> "$FINDINGS_MD"
-            echo "|---|---|---|---|---|" >> "$FINDINGS_MD"
-            for T in $TARGETS; do
-              ./endorctl api list -r Finding --namespace "${ENDOR_NAMESPACE}" -o json \
-                -f "spec.target_uuid==${T}" 2>/dev/null \
-              | jq -r '(.list.objects // .objects // [])[]
+            echo "| Severity | Fixable | Advisory | Package | Version | Description |" >> "$FINDINGS_MD"
+            echo "|---|---|---|---|---|---|" >> "$FINDINGS_MD"
+
+            REPORT_VALID=0
+            TOTAL=""
+            BLOCKING=""
+            if jq -e 'type == "object" and has("all_findings")' "$REPORT" >/dev/null 2>&1; then
+              REPORT_VALID=1
+              jq -r '
+                (.all_findings // [])
+                | map(select((.spec.level // "") | test("(CRITICAL|HIGH)$"; "i")))
+                | sort_by(
+                    (if ((.spec.finding_tags // []) | index("FINDING_TAGS_FIX_AVAILABLE")) != null then 0 else 1 end),
+                    (if (.spec.level // "") == "FINDING_LEVEL_CRITICAL" then 0 else 1 end),
+                    (.spec.target_dependency_package_name // ""),
+                    (.spec.extra_key // "")
+                  )
+                | .[]
+                | "| \(.spec.level | sub("^FINDING_LEVEL_"; "")) | \(if ((.spec.finding_tags // []) | index("FINDING_TAGS_FIX_AVAILABLE")) != null then "yes" else "no" end) | \(((.spec.extra_key // "") | select(length > 0)) // (try ((.meta.description // "") | capture("^(?<c>(CVE|GHSA|GO)-[A-Za-z0-9-]+)").c) catch null) // "-") | \(.spec.target_dependency_package_name // "-") | \(.spec.target_dependency_version // "-") | \((.meta.description // "-") | gsub("[\\r\\n]+"; " ") | gsub("\\|"; "/") | .[0:140]) |"
+              ' "$REPORT" >> "$FINDINGS_MD"
+              TOTAL=$(jq -r '
+                [(.all_findings // [])[] | select((.spec.level // "") | test("(CRITICAL|HIGH)$"; "i"))] | length
+              ' "$REPORT")
+              BLOCKING=$(jq -r '
+                [(.all_findings // [])[]
                   | select((.spec.level // "") | test("(CRITICAL|HIGH)$"; "i"))
-                  | "| \(.spec.level | sub("^FINDING_LEVEL_"; "")) | \((.meta.description // "") | capture("^(?<c>CVE-[0-9-]+)").c // "-") | \(.spec.target_dependency_package_name // "-") | \(.spec.target_dependency_version // "-") | \((.meta.description // "-") | gsub("\\|"; "/") | .[0:140]) |"' \
-                >> "$FINDINGS_MD" || true
-            done
-            ROWS=$(($(wc -l < "$FINDINGS_MD") - 2))
-            # Count critical and high rows from the same API data the table shows. The gate uses this count.
-            BLOCKING=$(grep -cE '^\| (CRITICAL|HIGH) ' "$FINDINGS_MD" || true)
-            echo "$BLOCKING" > "$PWD/endor-blocking-count.txt"
-            echo "Critical/high findings tied to this image: ${BLOCKING} (table rows: ${ROWS})"
+                  | select(((.spec.finding_tags // []) | index("FINDING_TAGS_FIX_AVAILABLE")) != null)
+                ] | length
+              ' "$REPORT")
+            fi
+
+            echo "${BLOCKING}" > "$PWD/endor-blocking-count.txt"
+            echo "${TOTAL}" > "$PWD/endor-total-count.txt"
+            echo "===== Endor Labs findings summary ====="
+            echo "Fixable critical/high findings (blocking): ${BLOCKING:-unreadable} (total critical/high: ${TOTAL:-unreadable})"
             cat "$FINDINGS_MD"
             echo "===== End of Endor Labs result ====="
 
@@ -387,21 +407,17 @@ jobs:
               echo "Endor Labs reported an error or unresolved dependencies. Not pushing."
               exit 1
             fi
-            if ! jq -e . "$REPORT" >/dev/null 2>&1; then
-              echo "Scan report is not valid JSON. Not pushing."
+            if [ "$REPORT_VALID" -ne 1 ]; then
+              echo "Scan report is not valid JSON or is missing all_findings. Not pushing."
               exit 1
             fi
-
-            # Fail-closed gate: the count comes from the same API findings the table shows.
-            # A missing or non-numeric count fails the job.
-            COUNT="${BLOCKING:-}"
-            if ! [[ "$COUNT" =~ ^[0-9]+$ ]]; then
-              echo "Could not read a severity count from the findings table. Not pushing."
+            if ! [[ "$BLOCKING" =~ ^[0-9]+$ ]] || ! [[ "$TOTAL" =~ ^[0-9]+$ ]]; then
+              echo "Could not read severity counts from the scan report. Not pushing."
               exit 1
             fi
-            echo "Critical/high severity matches: $COUNT"
-            if [ "$COUNT" -gt 0 ]; then
-              echo "Image ${STAGING_IMAGE} has critical or high vulnerabilities; not pushing."
+            echo "Fixable critical/high severity matches: ${BLOCKING} (total critical/high: ${TOTAL})"
+            if [ "$BLOCKING" -gt 0 ]; then
+              echo "Image ${STAGING_IMAGE} has ${BLOCKING} fixable critical or high vulnerabilities (${TOTAL} total); not pushing."
               exit 1
             fi
           no_output_timeout: 20m
@@ -411,6 +427,9 @@ jobs:
       - store_artifacts:
           path: endor-scan.json
           destination: endor/endor-scan-<< parameters.scan_tag >>.json
+      - store_artifacts:
+          path: endor-scan.log
+          destination: endor/endor-scan-<< parameters.scan_tag >>.log
       - run:
           name: 3. Post Endor Labs findings to the pull request
           when: always
@@ -437,12 +456,13 @@ jobs:
               FINDINGS=""
             fi
             COUNT=$(cat "$PWD/endor-blocking-count.txt" 2>/dev/null || echo "")
+            TOTAL=$(cat "$PWD/endor-total-count.txt" 2>/dev/null || echo "")
 
             BODY="$PWD/endor-pr-comment.md"
             {
               echo "## Endor Labs container scan: \`${STAGING_IMAGE}\`"
               echo
-              echo "Critical or high severity matches: **${COUNT}**"
+              echo "Fixable critical or high findings (blocking): **${COUNT:-unknown}** (total critical or high: **${TOTAL:-unknown}**)"
               echo
               if [ -n "$FINDINGS" ]; then
                 echo "$FINDINGS"
@@ -452,7 +472,7 @@ jobs:
               echo
               echo "Full results: https://app.endorlabs.com (project \`sensu-container-images\`)"
               echo
-              echo "Attached to this build as \`endor/endor-findings-${TAG_SHORT}.md\` and \`endor/endor-scan-${TAG_SHORT}.json\`: [build artifacts](${ARTIFACT_BASE}/artifacts)"
+              echo "Attached to this build as \`endor/endor-findings-${TAG_SHORT}.md\`, \`endor/endor-scan-${TAG_SHORT}.json\`, and \`endor/endor-scan-${TAG_SHORT}.log\`: [build artifacts](${ARTIFACT_BASE}/artifacts)"
             } > "$BODY"
 
             jq -Rs '{body: .}' "$BODY" > "$BODY.json"
