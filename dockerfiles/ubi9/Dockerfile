@@ -1,11 +1,11 @@
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 ARG ALPINE_VERSION=3.24
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS etcdctl-build
 ARG TARGETPLATFORM
 ARG TARGETARCH
 ARG BUILDPLATFORM
-ARG ETCD_SOURCE_REVISION=1b1ef2de63da0afae672ef5ddd411c7419921c23
+ARG ETCD_SOURCE_REVISION=38a468c39ac701819c7959a598ca47953fac4630
 
 RUN echo "Building on ${BUILDPLATFORM} for ${TARGETPLATFORM}"
 
@@ -56,7 +56,9 @@ EXPOSE 2379 2380 8080 8081 3000
 
 # ubi9 base already ships curl-minimal (provides /usr/bin/curl); installing
 # "curl" conflicts with it, so only add the packages not present in the base.
-RUN dnf install -y libpcap nmap-ncat && dnf clean all
+RUN dnf upgrade -y && \
+    dnf install -y libpcap nmap-ncat && \
+    dnf clean all
 
 RUN case "$TARGETPLATFORM" in \
   "linux/amd64") export DUMB_INIT_ARCH="amd64" ;; \

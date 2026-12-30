@@ -285,7 +285,6 @@ commands:
       - run: >
           docker run --rm << parameters.image >>:<< parameters.tag >>
           sh -c "<< parameters.command >>"
-
 jobs:
   build-docker:
     executor:
@@ -302,16 +301,223 @@ jobs:
         default: "sensu/sensu-ci"
       tag:
         type: string
+      scan_tag:
+        type: string
     steps:
-      - docker/build:
-          image: << parameters.image >>
-          tag: << parameters.tag >>
-          path: << parameters.path >>
-          extra_build_args: >-
-            --label=version=$SENSU_VERSION
-            --label=release=$BUILD_NUMBER
-            --push
-            --platform=<< parameters.platforms >>
+      - run:
+          name: 1. Build the staging image locally (not pushed)
+          command: |
+            set -e
+            STAGING_IMAGE="<< parameters.image >>:staging-${CIRCLE_SHA1}-<< parameters.scan_tag >>"
+            echo "export STAGING_IMAGE=${STAGING_IMAGE}" >> $BASH_ENV
+            # Dockerfile in <path>, build context is the repo root (entrypoint.sh and target/ live there).
+            # --load puts the image in the local daemon so it can be scanned before any push.
+            docker buildx build \
+              --platform=linux/amd64 \
+              --label=version=$SENSU_VERSION \
+              --label=release=$BUILD_NUMBER \
+              --load \
+              -t "${STAGING_IMAGE}" \
+              -f "<< parameters.path >>/Dockerfile" .
+      - run:
+          name: Install Endor Labs CLI
+          command: |
+            set -e
+            curl -fsSL https://api.endorlabs.com/download/latest/endorctl_linux_amd64 -o endorctl
+            echo "$(curl -fsSL https://api.endorlabs.com/sha/latest/endorctl_linux_amd64)  endorctl" | sha256sum -c
+            chmod +x endorctl
+            ./endorctl --version
+      - run:
+          name: 2. Scan the staging image with Endor Labs (fail on fixable critical or high)
+          command: |
+            set -e
+            TAR="$PWD/scan-image.tar"
+            REPORT="$PWD/endor-scan.json"
+            docker save -o "$TAR" "${STAGING_IMAGE}"
+            LOG="$PWD/endor-scan.log"
+
+            # Capture endorctl's stderr/stdout so errors are visible and can be checked.
+            # Retry transient server-side upsert races when parallel image scans hit the
+            # same Endor Labs project concurrently.
+            for SCAN_ATTEMPT in 1 2 3; do
+              set +e
+              ./endorctl container scan \
+                --namespace="${ENDOR_NAMESPACE}" \
+                --image="${STAGING_IMAGE}" \
+                --image-tar="$TAR" \
+                --project-name="sensu-container-images" \
+                -o json > "$REPORT" 2> "$LOG"
+              SCAN_EXIT=$?
+              set -e
+              if [ "$SCAN_EXIT" -eq 0 ] && ! grep -qE "ERROR findings-error|unable to upsert findings" "$LOG"; then
+                break
+              fi
+              if [ "$SCAN_ATTEMPT" -lt 3 ] && grep -qE "ERROR findings-error|unable to upsert findings" "$LOG"; then
+                SLEEP_SECS=$((SCAN_ATTEMPT * 10 + (RANDOM % 7)))
+                echo "Endor Labs returned a transient findings upsert error on attempt ${SCAN_ATTEMPT}; retrying in ${SLEEP_SECS}s..."
+                sleep "$SLEEP_SECS"
+                continue
+              fi
+              break
+            done
+
+            command -v jq >/dev/null || sudo apt-get install -y jq
+
+            # Print the scan log (not the raw multi-MB JSON report, which overflows
+            # CircleCI's log buffer and is already uploaded as a build artifact).
+            echo "===== Endor Labs scan log ====="
+            cat "$LOG" || true
+
+            # Build the critical/high findings table directly from endor-scan.json
+            # (.all_findings[]), sorted with fixable findings and CRITICAL severity first.
+            # Writes $PWD/endor-findings.md, $PWD/endor-blocking-count.txt, and
+            # $PWD/endor-total-count.txt.
+            FINDINGS_MD="$PWD/endor-findings.md"
+            : > "$FINDINGS_MD"
+            echo "| Severity | Fixable | Advisory | Package | Version | Description |" >> "$FINDINGS_MD"
+            echo "|---|---|---|---|---|---|" >> "$FINDINGS_MD"
+
+            REPORT_VALID=0
+            TOTAL=""
+            BLOCKING=""
+            if jq -e 'type == "object" and has("all_findings")' "$REPORT" >/dev/null 2>&1; then
+              REPORT_VALID=1
+              jq -r '
+                (.all_findings // [])
+                | map(select((.spec.level // "") | test("(CRITICAL|HIGH)$"; "i")))
+                | sort_by(
+                    (if ((.spec.finding_tags // []) | index("FINDING_TAGS_FIX_AVAILABLE")) != null then 0 else 1 end),
+                    (if (.spec.level // "") == "FINDING_LEVEL_CRITICAL" then 0 else 1 end),
+                    (.spec.target_dependency_package_name // ""),
+                    (.spec.extra_key // "")
+                  )
+                | .[]
+                | "| \(.spec.level | sub("^FINDING_LEVEL_"; "")) | \(if ((.spec.finding_tags // []) | index("FINDING_TAGS_FIX_AVAILABLE")) != null then "yes" else "no" end) | \(((.spec.extra_key // "") | select(length > 0)) // (try ((.meta.description // "") | capture("^(?<c>(CVE|GHSA|GO)-[A-Za-z0-9-]+)").c) catch null) // "-") | \(.spec.target_dependency_package_name // "-") | \(.spec.target_dependency_version // "-") | \((.meta.description // "-") | gsub("[\\r\\n]+"; " ") | gsub("\\|"; "/") | .[0:140]) |"
+              ' "$REPORT" >> "$FINDINGS_MD"
+              TOTAL=$(jq -r '
+                [(.all_findings // [])[] | select((.spec.level // "") | test("(CRITICAL|HIGH)$"; "i"))] | length
+              ' "$REPORT")
+              BLOCKING=$(jq -r '
+                [(.all_findings // [])[]
+                  | select((.spec.level // "") | test("(CRITICAL|HIGH)$"; "i"))
+                  | select(((.spec.finding_tags // []) | index("FINDING_TAGS_FIX_AVAILABLE")) != null)
+                ] | length
+              ' "$REPORT")
+            fi
+
+            echo "${BLOCKING}" > "$PWD/endor-blocking-count.txt"
+            echo "${TOTAL}" > "$PWD/endor-total-count.txt"
+            echo "===== Endor Labs findings summary ====="
+            echo "Fixable critical/high findings (blocking): ${BLOCKING:-unreadable} (total critical/high: ${TOTAL:-unreadable})"
+            cat "$FINDINGS_MD"
+            echo "===== End of Endor Labs result ====="
+
+            # Fail closed. A scan that did not complete must never count as clean.
+            if [ "$SCAN_EXIT" -ne 0 ]; then
+              echo "endorctl exited with ${SCAN_EXIT}; scan did not complete. Not pushing."
+              exit 1
+            fi
+            if grep -qE "^ERROR|dependency-resolution-error" "$LOG"; then
+              echo "Endor Labs reported an error or unresolved dependencies. Not pushing."
+              exit 1
+            fi
+            if [ "$REPORT_VALID" -ne 1 ]; then
+              echo "Scan report is not valid JSON or is missing all_findings. Not pushing."
+              exit 1
+            fi
+            if ! [[ "$BLOCKING" =~ ^[0-9]+$ ]] || ! [[ "$TOTAL" =~ ^[0-9]+$ ]]; then
+              echo "Could not read severity counts from the scan report. Not pushing."
+              exit 1
+            fi
+            echo "Fixable critical/high severity matches: ${BLOCKING} (total critical/high: ${TOTAL})"
+            if [ "$BLOCKING" -gt 0 ]; then
+              echo "Image ${STAGING_IMAGE} has ${BLOCKING} fixable critical or high vulnerabilities (${TOTAL} total); not pushing."
+              exit 1
+            fi
+          no_output_timeout: 20m
+      - store_artifacts:
+          path: endor-findings.md
+          destination: endor/endor-findings-<< parameters.scan_tag >>.md
+      - store_artifacts:
+          path: endor-scan.json
+          destination: endor/endor-scan-<< parameters.scan_tag >>.json
+      - store_artifacts:
+          path: endor-scan.log
+          destination: endor/endor-scan-<< parameters.scan_tag >>.log
+      - run:
+          name: 3. Post Endor Labs findings to the pull request
+          when: always
+          command: |
+            # Only pull request builds have a PR number; skip branch and triggered builds.
+            if [ -z "${CIRCLE_PULL_REQUEST:-}" ]; then
+              echo "Not a pull request build; skipping PR comment."
+              exit 0
+            fi
+            PR_NUMBER="${CIRCLE_PULL_REQUEST##*/}"
+            REPORT="$PWD/endor-scan.json"
+            if [ ! -f "$REPORT" ]; then
+              echo "No scan report found; nothing to post."
+              exit 0
+            fi
+
+            # Link to the artifacts uploaded by the store_artifacts step for this scan.
+            ARTIFACT_BASE="${CIRCLE_BUILD_URL}"
+            TAG_SHORT="<< parameters.scan_tag >>"
+            FINDINGS_MD="$PWD/endor-findings.md"
+            if [ -s "$FINDINGS_MD" ] && [ "$(wc -l < "$FINDINGS_MD")" -gt 2 ]; then
+              FINDINGS=$(cat "$FINDINGS_MD")
+            else
+              FINDINGS=""
+            fi
+            COUNT=$(cat "$PWD/endor-blocking-count.txt" 2>/dev/null || echo "")
+            TOTAL=$(cat "$PWD/endor-total-count.txt" 2>/dev/null || echo "")
+
+            BODY="$PWD/endor-pr-comment.md"
+            {
+              echo "## Endor Labs container scan: \`${STAGING_IMAGE}\`"
+              echo
+              echo "Fixable critical or high findings (blocking): **${COUNT:-unknown}** (total critical or high: **${TOTAL:-unknown}**)"
+              echo
+              if [ -n "$FINDINGS" ]; then
+                echo "$FINDINGS"
+              else
+                echo "No critical or high findings were listed in the report. See the full report in the Endor Labs console."
+              fi
+              echo
+              echo "Full results: https://app.endorlabs.com (project \`sensu-container-images\`)"
+              echo
+              echo "Attached to this build as \`endor/endor-findings-${TAG_SHORT}.md\`, \`endor/endor-scan-${TAG_SHORT}.json\`, and \`endor/endor-scan-${TAG_SHORT}.log\`: [build artifacts](${ARTIFACT_BASE}/artifacts)"
+            } > "$BODY"
+
+            jq -Rs '{body: .}' "$BODY" > "$BODY.json"
+            if [ -z "${GITHUB_TOKEN:-}" ]; then
+              echo "GITHUB_TOKEN is not set in the endorlabs context; cannot post the PR comment."
+              exit 0
+            fi
+            curl -fsS -X POST \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/json" \
+              --data-binary "@$BODY.json" \
+              "https://api.github.com/repos/sensu/sensu-docker/issues/${PR_NUMBER}/comments" \
+              > /dev/null && echo "Posted Endor Labs report to PR #${PR_NUMBER}."
+          no_output_timeout: 5m
+      - run:
+          name: 4. Push the staging image once (all platforms, plus release tags)
+          command: |
+            set -e
+            # One push. Tags are added to the same push, so no second push happens.
+            TAGS=(-t "${STAGING_IMAGE}")
+            for T in $(echo "<< parameters.tag >>" | tr ',' ' '); do
+              TAGS+=(-t "<< parameters.image >>:${T}")
+            done
+            docker buildx build \
+              --platform=<< parameters.platforms >> \
+              --label=version=$SENSU_VERSION \
+              --label=release=$BUILD_NUMBER \
+              --push \
+              "${TAGS[@]}" \
+              -f "<< parameters.path >>/Dockerfile" .
 
 workflows:
   docker:
@@ -321,6 +527,9 @@ workflows:
           platforms: linux/386,linux/amd64,linux/arm/v6,linux/arm/v7,linux/arm64,linux/ppc64le,linux/s390x
           path: dockerfiles/alpine
           tag: "$TARGET_BRANCH_NO_SLASHES-$CIRCLE_BRANCH_NO_SLASHES-alpine,$TARGET_REVISION-alpine,$SENSU_VERSION-$BUILD_NUMBER-alpine"
+          scan_tag: alpine
+          context:
+            - endorlabs
           pre-steps:
             - checkout
             - docker-login
@@ -367,7 +576,7 @@ workflows:
                 tag: "$TARGET_REVISION-alpine"
                 command: >-
                   etcdctl version | grep -Fx 'etcdctl version: 3.6.13' &&
-                  etcdctl version | grep -Fx 'Git SHA: 1b1ef2de63da0afae672ef5ddd411c7419921c23'
+                  etcdctl version | grep -Fx 'Git SHA: 38a468c39ac701819c7959a598ca47953fac4630'
             - docker-run-command:
                 image: sensu/sensu-ci
                 tag: "$TARGET_REVISION-alpine"
@@ -385,6 +594,9 @@ workflows:
           platforms: linux/amd64
           path: dockerfiles/ubi8
           tag: "$TARGET_BRANCH_NO_SLASHES-$CIRCLE_BRANCH_NO_SLASHES-rhel8,$TARGET_REVISION-rhel8,$SENSU_VERSION-$BUILD_NUMBER-rhel8"
+          scan_tag: rhel8
+          context:
+            - endorlabs
           pre-steps:
             - checkout
             - docker-login
@@ -405,7 +617,7 @@ workflows:
                 tag: "$TARGET_REVISION-rhel8"
                 command: >-
                   etcdctl version | grep -Fx 'etcdctl version: 3.6.13' &&
-                  etcdctl version | grep -Fx 'Git SHA: 1b1ef2de63da0afae672ef5ddd411c7419921c23'
+                  etcdctl version | grep -Fx 'Git SHA: 38a468c39ac701819c7959a598ca47953fac4630'
             - docker-run-command:
                 image: sensu/sensu-ci
                 tag: "$TARGET_REVISION-rhel8"
@@ -423,6 +635,9 @@ workflows:
           platforms: linux/amd64
           path: dockerfiles/ubi9
           tag: "$TARGET_BRANCH_NO_SLASHES-$CIRCLE_BRANCH_NO_SLASHES-rhel9,$TARGET_REVISION-rhel9,$SENSU_VERSION-$BUILD_NUMBER-rhel9"
+          scan_tag: rhel9
+          context:
+            - endorlabs
           pre-steps:
             - checkout
             - docker-login
@@ -443,7 +658,7 @@ workflows:
                 tag: "$TARGET_REVISION-rhel9"
                 command: >-
                   etcdctl version | grep -Fx 'etcdctl version: 3.6.13' &&
-                  etcdctl version | grep -Fx 'Git SHA: 1b1ef2de63da0afae672ef5ddd411c7419921c23'
+                  etcdctl version | grep -Fx 'Git SHA: 38a468c39ac701819c7959a598ca47953fac4630'
             - docker-run-command:
                 image: sensu/sensu-ci
                 tag: "$TARGET_REVISION-rhel9"
@@ -461,6 +676,9 @@ workflows:
           platforms: linux/amd64
           path: dockerfiles/ubi10
           tag: "$TARGET_BRANCH_NO_SLASHES-$CIRCLE_BRANCH_NO_SLASHES-rhel10,$TARGET_REVISION-rhel10,$SENSU_VERSION-$BUILD_NUMBER-rhel10"
+          scan_tag: rhel10
+          context:
+            - endorlabs
           pre-steps:
             - checkout
             - docker-login
@@ -481,7 +699,7 @@ workflows:
                 tag: "$TARGET_REVISION-rhel10"
                 command: >-
                   etcdctl version | grep -Fx 'etcdctl version: 3.6.13' &&
-                  etcdctl version | grep -Fx 'Git SHA: 1b1ef2de63da0afae672ef5ddd411c7419921c23'
+                  etcdctl version | grep -Fx 'Git SHA: 38a468c39ac701819c7959a598ca47953fac4630'
             - docker-run-command:
                 image: sensu/sensu-ci
                 tag: "$TARGET_REVISION-rhel10"

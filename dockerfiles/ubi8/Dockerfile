@@ -1,11 +1,11 @@
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 ARG ALPINE_VERSION=3.24
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS etcdctl-build
 ARG TARGETPLATFORM
 ARG TARGETARCH
 ARG BUILDPLATFORM
-ARG ETCD_SOURCE_REVISION=1b1ef2de63da0afae672ef5ddd411c7419921c23
+ARG ETCD_SOURCE_REVISION=38a468c39ac701819c7959a598ca47953fac4630
 
 RUN echo "Building on ${BUILDPLATFORM} for ${TARGETPLATFORM}"
 
@@ -33,7 +33,7 @@ RUN --mount=type=cache,id=etcdctl-gomod,target=/go/pkg/mod,sharing=locked \
       -o /etcdctl .; \
     chmod +x /etcdctl
 
-FROM registry.access.redhat.com/ubi8/ubi:8.10
+FROM registry.access.redhat.com/ubi8/ubi-minimal:8.10
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
 
@@ -54,9 +54,12 @@ VOLUME /var/lib/sensu
 
 EXPOSE 2379 2380 8080 8081 3000
 
-RUN dnf install -y libpcap nmap-ncat curl && \
-    dnf upgrade -y sqlite-libs openssl-libs && \
-    dnf clean all
+# ubi8-minimal uses microdnf (no Python/setuptools/subscription-manager) and ships
+# curl-minimal (provides /usr/bin/curl). Install shadow-utils for groupadd/useradd
+# and hostname for entrypoint.sh fallback.
+RUN microdnf upgrade -y && \
+    microdnf install -y --nodocs libpcap nmap-ncat shadow-utils hostname && \
+    microdnf clean all
 
 RUN case "$TARGETPLATFORM" in \
   "linux/amd64") export DUMB_INIT_ARCH="amd64" ;; \
