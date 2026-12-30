@@ -562,7 +562,7 @@ workflows:
                 tag: "$TARGET_REVISION-alpine"
                 command: >-
                   etcdctl version | grep -Fx 'etcdctl version: 3.6.13' &&
-                  etcdctl version | grep -Fx 'Git SHA: 1b1ef2de63da0afae672ef5ddd411c7419921c23'
+                  etcdctl version | grep -Fx 'Git SHA: 38a468c39ac701819c7959a598ca47953fac4630'
             - docker-run-command:
                 image: sensu/sensu-ci
                 tag: "$TARGET_REVISION-alpine"
@@ -603,7 +603,7 @@ workflows:
                 tag: "$TARGET_REVISION-rhel8"
                 command: >-
                   etcdctl version | grep -Fx 'etcdctl version: 3.6.13' &&
-                  etcdctl version | grep -Fx 'Git SHA: 1b1ef2de63da0afae672ef5ddd411c7419921c23'
+                  etcdctl version | grep -Fx 'Git SHA: 38a468c39ac701819c7959a598ca47953fac4630'
             - docker-run-command:
                 image: sensu/sensu-ci
                 tag: "$TARGET_REVISION-rhel8"
@@ -644,7 +644,7 @@ workflows:
                 tag: "$TARGET_REVISION-rhel9"
                 command: >-
                   etcdctl version | grep -Fx 'etcdctl version: 3.6.13' &&
-                  etcdctl version | grep -Fx 'Git SHA: 1b1ef2de63da0afae672ef5ddd411c7419921c23'
+                  etcdctl version | grep -Fx 'Git SHA: 38a468c39ac701819c7959a598ca47953fac4630'
             - docker-run-command:
                 image: sensu/sensu-ci
                 tag: "$TARGET_REVISION-rhel9"
@@ -685,7 +685,7 @@ workflows:
                 tag: "$TARGET_REVISION-rhel10"
                 command: >-
                   etcdctl version | grep -Fx 'etcdctl version: 3.6.13' &&
-                  etcdctl version | grep -Fx 'Git SHA: 1b1ef2de63da0afae672ef5ddd411c7419921c23'
+                  etcdctl version | grep -Fx 'Git SHA: 38a468c39ac701819c7959a598ca47953fac4630'
             - docker-run-command:
                 image: sensu/sensu-ci
                 tag: "$TARGET_REVISION-rhel10"
