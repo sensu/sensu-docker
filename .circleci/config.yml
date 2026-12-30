@@ -337,15 +337,29 @@ jobs:
             LOG="$PWD/endor-scan.log"
 
             # Capture endorctl's stderr/stdout so errors are visible and can be checked.
-            set +e
-            ./endorctl container scan \
-              --namespace="${ENDOR_NAMESPACE}" \
-              --image="${STAGING_IMAGE}" \
-              --image-tar="$TAR" \
-              --project-name="sensu-container-images" \
-              -o json > "$REPORT" 2> "$LOG"
-            SCAN_EXIT=$?
-            set -e
+            # Retry transient server-side upsert races when parallel image scans hit the
+            # same Endor Labs project concurrently.
+            for SCAN_ATTEMPT in 1 2 3; do
+              set +e
+              ./endorctl container scan \
+                --namespace="${ENDOR_NAMESPACE}" \
+                --image="${STAGING_IMAGE}" \
+                --image-tar="$TAR" \
+                --project-name="sensu-container-images" \
+                -o json > "$REPORT" 2> "$LOG"
+              SCAN_EXIT=$?
+              set -e
+              if [ "$SCAN_EXIT" -eq 0 ] && ! grep -qE "ERROR findings-error|unable to upsert findings" "$LOG"; then
+                break
+              fi
+              if [ "$SCAN_ATTEMPT" -lt 3 ] && grep -qE "ERROR findings-error|unable to upsert findings" "$LOG"; then
+                SLEEP_SECS=$((SCAN_ATTEMPT * 10 + (RANDOM % 7)))
+                echo "Endor Labs returned a transient findings upsert error on attempt ${SCAN_ATTEMPT}; retrying in ${SLEEP_SECS}s..."
+                sleep "$SLEEP_SECS"
+                continue
+              fi
+              break
+            done
 
             command -v jq >/dev/null || sudo apt-get install -y jq
 

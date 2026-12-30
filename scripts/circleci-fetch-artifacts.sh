@@ -79,6 +79,19 @@ for row in $(cat $artifact_json | jq -r ".items[] | select(.path | contains(\"$f
     output_path="${destination}/$(_jq $row '.path')"
     section "downloading artifact: $(_jq $row '.path') from job: $target_job"
     mkdir -p $(dirname $output_path)
-    curl -fsSLH "Circle-Token: $CIRCLE_TOKEN" -o ${output_path} $(_jq $row '.url')
+    artifact_url="$(_jq $row '.url')"
+    downloaded=0
+    for attempt in 1 2 3 4 5; do
+        if curl -fsSLH "Circle-Token: $CIRCLE_TOKEN" -o "${output_path}" "${artifact_url}"; then
+            downloaded=1
+            break
+        fi
+        echo "attempt ${attempt} failed for ${output_path}; retrying..." >&2
+        sleep $((attempt * 2))
+    done
+    if [ "${downloaded}" -ne 1 ]; then
+        echo "error: failed to download ${output_path} after 5 attempts" >&2
+        exit 1
+    fi
     echo "downloaded to: $output_path"
 done
